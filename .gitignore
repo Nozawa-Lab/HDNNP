@@ -1,11 +1,12 @@
-~/HDNNP/memofile
+~/HDNNP
+# HDNNPのスクリプトのチェックに使用したスクリプトを保持
 memo/
+# 学習に使うデータを保持
 data/
+# 実行したchkptを保存
 work/
-02chkpt/
-chkpt/
+# HDNNPを実行したディレクトリ
+*chkpt/
+
 scripts/__pycache__
 hdnnp/__pycache__
-log*
-testlog
-trainlog
