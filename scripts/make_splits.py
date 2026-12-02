@@ -5,7 +5,7 @@ scripts/make_splits.py
 Generate splits.json by scanning processed .npz files automatically.
 
 Usage:
-    python scripts/make_splits.py [-p <processed_dir>] [-s <seed>] [--train-fraction <frac>] [--valid-fraction <frac>]
+    python scripts/make_splits.py [-p <processed_dir>] [-s <seed>] [--dataset-type {known,unknown}]
 """
 import argparse
 import json
@@ -48,6 +48,12 @@ def main():
         default=hdnnp_config.SPLIT_SEED, # config からデフォルト値を取得
         help=f'Random seed for reproducible shuffling (default from config: {hdnnp_config.SPLIT_SEED})'
     )
+    parser.add_argument(
+        '--dataset-type', '-d',
+        choices=('known', 'unknown'),
+        default='known',
+        help='Dataset type (default: known)'
+    )
     '''
     parser.add_argument(
         '--train-fraction',
@@ -79,7 +85,9 @@ def main():
     files_test = sorted([f"{p.stem}" for p in proc_test.glob('*.npz')])
 
     # splits.json には processed_dir からの相対パス (例: train/xxx) を記録する
-    if hdnnp_config.SPLIT_MODE == "random":
+    if args.dataset_type == "unknown":
+        splits = {'train': [], 'valid': [], 'test': files_test}
+    elif hdnnp_config.SPLIT_MODE == "random":
         # train-valid を固定シードでシャッフルして分割
         proc_train_valid = args.processed_dir / "train-valid"
         files_train_valid = sorted([f"train-valid/{p.stem}" for p in proc_train_valid.glob('*.npz')])
