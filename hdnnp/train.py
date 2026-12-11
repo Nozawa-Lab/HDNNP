@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 from . import config as hdnnp_config
 #from .symmetry_calculator import SymmetryCalculator
 from .symmetry_calculator_periodic import SymmetryCalculator
+from .acsf_processing import normalize_acsf, filter_irrelevant_acsfs
 # EarlyStopper クラスは、このファイル内またはインポートされるモジュールで定義されていると仮定します。
 # もし未定義の場合は、以前の回答から EarlyStopper クラスの定義をここに含めてください。
 
@@ -114,7 +115,9 @@ def train(
     model: torch.nn.Module,
     sym_calc: SymmetryCalculator,
     device: torch.device,
-    log_file_path: Path
+    log_file_path: Path,
+    sf_range_data: dict = None,
+    valid_indices_data: dict = None,
 ) -> Tuple[torch.nn.Module, List[float], List[float], List[float]]:
     """
     HDNNPモデルの学習ループ。
@@ -124,6 +127,8 @@ def train(
         sym_calc (SymmetryCalculator): 対称性関数計算機。
         device (torch.device): 計算に使用するデバイス。
         log_file_path (Path): イテレーションごとのログを保存するファイルパス。
+        sf_range_data (dict): ACSF規格化用の最小値・最大値データ。Noneの場合は規格化なし。
+        valid_indices_data (dict): 有効なACSFインデックス情報。
     Returns:
         Tuple[torch.nn.Module, List[float], List[float], List[float]]:
             - 学習済みモデル, 損失の履歴, エネルギーRMSEの履歴, 力RMSEの履歴
@@ -132,6 +137,15 @@ def train(
         device = next(model.parameters()).device
     else:
         model = model.to(device)
+
+    # ACSF規格化の準備
+    use_normalization = sf_range_data is not None and valid_indices_data is not None
+    if use_normalization:
+        g_min = sf_range_data['G_min'].to(device=device, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        g_max = sf_range_data['G_max'].to(device=device, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        valid_indices_per_species = valid_indices_data['valid_acsf_indices_per_species']
+        species_map = sym_calc.species_map
+        z2element_map = sym_calc.z2element_map
 
     try:
         batch_data: Dict[str, Tensor] = next(iter(dataloader))
@@ -216,7 +230,15 @@ def train(
                                 continue
                             Ri, Zi, cell_mati = R_closure_grad[i, :n_atoms_i], Z_padded[i, :n_atoms_i], cell_batch[i]
                             Gi = sym_calc.compute(Ri, Zi, cell_mati)
-                            Ei_atoms = model(Gi, Zi)
+                            
+                            # Step 2-3: ACSF規格化とフィルタリング
+                            if use_normalization:
+                                Gi_norm = normalize_acsf(Gi, g_min, g_max)
+                                Gi_filtered = filter_irrelevant_acsfs(Gi_norm, Zi, valid_indices_per_species, species_map, z2element_map)
+                                Ei_atoms = model(Gi_filtered, Zi)
+                            else:
+                                Ei_atoms = model(Gi, Zi)
+                            
                             E_pred_samples_list_closure.append(Ei_atoms.sum())
 
                         E_pred_batch_for_loss = torch.stack(E_pred_samples_list_closure)
@@ -273,7 +295,15 @@ def train(
                             continue
                         Ri, Zi, cell_mati = R_local_for_grad[i, :n_atoms_i], Z_padded[i, :n_atoms_i], cell_batch[i]
                         Gi = sym_calc.compute(Ri, Zi, cell_mati)
-                        Ei_atoms = model(Gi, Zi)
+                        
+                        # Step 2-3: ACSF規格化とフィルタリング
+                        if use_normalization:
+                            Gi_norm = normalize_acsf(Gi, g_min, g_max, valid_indices_per_species)
+                            Gi_filtered = filter_irrelevant_acsfs(Gi_norm, Zi, valid_indices_per_species, species_map, z2element_map)
+                            Ei_atoms = model(Gi_filtered, Zi)
+                        else:
+                            Ei_atoms = model(Gi, Zi)
+                        
                         E_pred_samples_list.append(Ei_atoms.sum())
                     
                     E_pred_batch_for_loss = torch.stack(E_pred_samples_list)

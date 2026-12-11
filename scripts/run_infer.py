@@ -49,8 +49,9 @@ from hdnnp.model import HDNNPModel
 #from hdnnp.symmetry_calculator import SymmetryCalculator
 from hdnnp.symmetry_calculator_periodic import SymmetryCalculator
 from hdnnp.loss import combined_loss
+from hdnnp.acsf_processing import normalize_acsf, filter_irrelevant_acsfs
 
-PROCESSED_DIR = Path("/home/takushima/HDNNP/data/processed_fp64_onlytetra")
+PROCESSED_DIR = Path("/home/takushima/HDNNP/data/Al13Fe4_111_test/fe5processed")
 #PROCESSED_DIR = hdnnp_config.PROCESSED_DATA_DIR
 #TRAIN_VALID_DIR = PROCESSED_DIR / "train_valid"
 TRAIN_DIR = PROCESSED_DIR / "train"
@@ -98,25 +99,40 @@ def infer_and_evaluate_optimized(
     dataloader_eval: torch.utils.data.DataLoader, 
     sym_calc_eval: SymmetryCalculator, 
     device_eval: torch.device,
-    g_min: Optional[torch.Tensor],
-    g_max: Optional[torch.Tensor],
+    sf_range_data: dict = None,
+    valid_indices_data: dict = None,
     data_split_name: str = "Test",
     force_training_enabled: bool = True
 ) -> Tuple[Dict[str, float], Dict[str, np.ndarray]]:
     """
     最適化された推論・評価関数。
+    
+    Args:
+        model_eval: 評価対象のHDNNPモデル
+        dataloader_eval: 評価用データローダー
+        sym_calc_eval: 対称性計算器
+        device_eval: 計算デバイス (CPU/GPU)
+        sf_range_data: ACSFの最小値・最大値情報を含む辞書 ('g_min' および 'g_max' キーを含む)
+        valid_indices_data: ACSF有効インデックス情報 ('valid_acsf_indices_per_species' キーを含む)
+        data_split_name: データセット名 (Train/Valid/Test)
+        force_training_enabled: 力の計算と評価を行うか
+        
+    Returns:
+        metrics, plot_data の辞書タプル
     """
     model_eval.eval()
     log(f"Starting optimized inference and evaluation for {data_split_name} set...")
     start_time = time.time()
 
     extrapolation_detected_summary = False
-    if g_min is not None and g_max is not None:
-        g_min = g_min.to(device_eval)
-        g_max = g_max.to(device_eval)
-        log("Extrapolation check enabled.")
-    else:
-        log("Extrapolation check disabled (sf_range.pt not found or not provided).", level="WARN")
+    
+    use_normalization = sf_range_data is not None and valid_indices_data is not None
+    if use_normalization:
+        g_min = sf_range_data['G_min'].to(device=device_eval, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        g_max = sf_range_data['G_max'].to(device=device_eval, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        valid_indices_per_species = valid_indices_data['valid_acsf_indices_per_species']
+        species_map = sym_calc_eval.species_map
+        z2element_map = sym_calc_eval.z2element_map    
 
     max_n_atoms_global = 0
     if isinstance(dataloader_eval.dataset, HDNPDataset):
@@ -155,31 +171,59 @@ def infer_and_evaluate_optimized(
                     E_pred_total_list.append(torch.tensor(0.0, device=device_eval, dtype=R_batch.dtype))
                     continue
                 Gi = sym_calc_eval.compute(R_batch[i, :n_atoms_i], Z_batch[i, :n_atoms_i], cell_batch[i]).to(dtype=target_dtype)
+
+                # ACSF規格化とフィルタリング
+                if use_normalization:
+                    Gi_norm = normalize_acsf(Gi, g_min, g_max)
+                    Gi_filtered = filter_irrelevant_acsfs(
+                        Gi_norm, 
+                        Z_batch[i, :n_atoms_i], 
+                        valid_indices_per_species, 
+                        species_map, 
+                        z2element_map
+                    )
+
                 
-                # ▼▼▼ 修正箇所: 外挿検知ログをさらに詳細化 ▼▼▼
+                # 外挿判定
                 if g_min is not None and g_max is not None:
-                    is_outside = (Gi < g_min) | (Gi > g_max)
-                    if torch.any(is_outside):
+                    if use_normalization:
+                        # 有効なACSFのみで外挺判定
+                        is_outside_valid = (Gi_norm + hdnnp_config.NUMERICAL_EPSILON < -1.0) | (Gi_norm - hdnnp_config.NUMERICAL_EPSILON > +1.0)
+                    else:
+                        # 従来の方法（全列でチェック）
+                        is_outside_valid = (Gi + hdnnp_config.NUMERICAL_EPSILON < -1.0) | (Gi - hdnnp_config.NUMERICAL_EPSILON > +1.0)
+                                    
+                    if torch.any(is_outside_valid):
                         extrapolation_detected_summary = True
                         file_stem = dataloader_eval.dataset.file_list[i]
                         filename = f"{file_stem}.npz"
-                        
-                        outlier_atom_indices = torch.where(is_outside.any(dim=1))[0]
+                                        
+                        outlier_atom_indices = torch.where(is_outside_valid.any(dim=1))[0]
                         for atom_idx in outlier_atom_indices:
                             z_val = Z_batch[i, atom_idx].item()
                             species = sym_calc_eval.z2element_map.get(int(z_val), f"Z={z_val}")
-                            
+                            species_idx = species_map.get(species, None)
+                                            
                             # 外挿を引き起こしたSF成分のインデックスを取得
-                            outlier_sf_indices = torch.where(is_outside[atom_idx])[0]
+                            outlier_sf_indices = torch.where(is_outside_valid[atom_idx])[0]
                             for sf_idx_tensor in outlier_sf_indices:
                                 sf_idx = sf_idx_tensor.item()
-                                # SFマップからパラメータ情報を取得
-                                sf_params = sym_calc_eval.sf_index_map[sf_idx]
-                                # 詳細なログを出力
-                                log(f"Extrapolation in '{filename}', atom_idx={atom_idx.item()} ({species}), SF_idx={sf_idx} [{sf_params}]", level="WARN")
-                # ▲▲▲ 修正ここまで ▲▲▲
+                                if sf_idx in valid_indices_per_species[species_idx]:
+                                    # SFマップからパラメータ情報を取得
+                                    # sf_index_map はリスト型なので、インデックスでアクセス
+                                    if isinstance(sym_calc_eval.sf_index_map, list) and 0 <= sf_idx < len(sym_calc_eval.sf_index_map):
+                                        sf_params = sym_calc_eval.sf_index_map[sf_idx]
+                                    else:
+                                        sf_params = "unknown"
+                                    # 詳細なログを出力
+                                    log(f"Extrapolation in '{filename}', atom_idx={atom_idx.item()} ({species}), SF_idx={sf_idx} [{sf_params}]", level="WARN")
+                                    
+                
+                if use_normalization:
+                    Ei_atoms_pred = model_eval(Gi_filtered, Z_batch[i, :n_atoms_i])
+                else:
+                    Ei_atoms_pred = model_eval(Gi, Z_batch[i, :n_atoms_i])
 
-                Ei_atoms_pred = model_eval(Gi, Z_batch[i, :n_atoms_i])
                 E_pred_total_list.append(Ei_atoms_pred.sum())
             E_pred_total_for_grad = torch.stack(E_pred_total_list)
 
@@ -278,7 +322,7 @@ def main():
 
     LOG_DIR = CHECKPOINT_DIR / "log"
     TRAINED_MODEL_PATH = CHECKPOINT_DIR / hdnnp_config.TRAINED_MODEL_FILENAME
-    SF_RANGE_PATH = CHECKPOINT_DIR / hdnnp_config.SF_RANGE_FILENAME
+    #SF_RANGE_PATH = CHECKPOINT_DIR / hdnnp_config.SF_RANGE_FILENAME
 
     if hdnnp_config.SET_RANDOM_SEED:
         set_random_seed(hdnnp_config.RANDOM_SEED_VALUE)
@@ -291,8 +335,15 @@ def main():
 
     log("Initializing SymmetryCalculator...")
     sym_calc = SymmetryCalculator()
-    INPUT_DIM = sym_calc.total_sf_dim
-    log(f"SymmetryCalculator initialized. Input dimension: {INPUT_DIM}")
+
+    # INPUT_DIM は各元素に対応する有効ACSF数（全元素で同じ）
+    if sym_calc.valid_acsf_indices_per_species:
+        INPUT_DIM = len(list(sym_calc.valid_acsf_indices_per_species.values())[0])
+        log(f"Symmetry calculator loaded. Input dim (filtered ACSF): {INPUT_DIM}")
+    else:
+        # fallback: 有効インデックスがない場合は従来の方式
+        INPUT_DIM = sym_calc.total_sf_dim
+        log(f"Symmetry calculator loaded. Input dim (unfiltered): {INPUT_DIM}")
     
     log(f"Loading splits data from: {SPLITS_JSON}")
     if not SPLITS_JSON.exists(): sys.exit(log(f"[ERROR] splits.json not found at {SPLITS_JSON}", "ERROR"))
@@ -303,7 +354,8 @@ def main():
     use_force = hdnnp_config.USE_FORCE_TRAINING
     log(f"Force evaluation is {'ENABLED' if use_force else 'DISABLED'} based on training config.")
     
-    g_min, g_max = None, None
+    valid_indices_data = None
+    """
     if hdnnp_config.EXTRAPOLATION_CHECK_ENABLED:
         if SF_RANGE_PATH.exists():
             log(f"Loading symmetry function range from: {SF_RANGE_PATH}")
@@ -313,12 +365,63 @@ def main():
                 log("Symmetry function range loaded successfully.")
             except Exception as e:
                 log(f"Could not load SF range file: {e}", level="ERROR")
-    
+    """
+    sf_range_path = CHECKPOINT_DIR / "sf_range.pt"
+    valid_indices_path = CHECKPOINT_DIR / "valid_acsf_indices.pt"
+    sf_range_data = None
+    valid_indices_data = None
+
+    if sf_range_path.exists() and valid_indices_path.exists():
+        try:
+            sf_range_data = torch.load(sf_range_path, weights_only=False)
+            valid_indices_data = torch.load(valid_indices_path, weights_only=False)
+            log(f"Loaded SF range from: {sf_range_path}")
+            log(f"Loaded valid ACSF indices from: {valid_indices_path}")
+        except Exception as e:
+            log(f"Error loading SF range or valid indices: {e}", level="WARN")
+            sf_range_data = None
+            valid_indices_data = None
+    else:
+        log("SF range or valid indices not found. Training without ACSF normalization/filtering.", level="WARN")
+
     log(f"Loading trained model from: {TRAINED_MODEL_PATH}")
     model = HDNNPModel(INPUT_DIM).to(DEVICE)
     model.load_state_dict(torch.load(TRAINED_MODEL_PATH, map_location=DEVICE))
     model = model.to(dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
     log("Trained model loaded successfully.")
+
+    """
+    # valid_acsf_indices.pt の読み込み
+    VALID_INDICES_PATH = CHECKPOINT_DIR / "valid_acsf_indices.pt"
+    if VALID_INDICES_PATH.exists():
+        try:
+            valid_indices_data = torch.load(VALID_INDICES_PATH, weights_only=False)
+            log(f"Loaded valid ACSF indices from: {VALID_INDICES_PATH}")
+        except Exception as e:
+            log(f"Error loading valid indices: {e}", level="WARN")
+    else:
+        log("Valid ACSF indices file not found. Some normalization/filtering will be disabled.", level="WARN")
+    
+    log(f"Loading trained model from: {TRAINED_MODEL_PATH}")
+    try:
+        # チェックポイントからモデルパラメータのサイズを読み込む
+        checkpoint = torch.load(TRAINED_MODEL_PATH, map_location=DEVICE)
+        
+        # 最初のニューラルネットの入力層サイズをチェックポイントから取得
+        # (element_nns.Al.net.0.weight の第2次元がINPUT_DIM)
+        sample_weight_key = [k for k in checkpoint.keys() if '.net.0.weight' in k][0]
+        INPUT_DIM_from_checkpoint = checkpoint[sample_weight_key].shape[1]
+        
+        # モデルを正しいINPUT_DIMで初期化
+        log(f"Input dimension from checkpoint: {INPUT_DIM_from_checkpoint} (SymmetryCalculator total_sf_dim: {INPUT_DIM})")
+        model = HDNNPModel(INPUT_DIM_from_checkpoint).to(DEVICE)
+        model.load_state_dict(checkpoint)
+        model = model.to(dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        log("Trained model loaded successfully.")
+    except Exception as e:
+        log(f"Error loading trained model: {e}", level="ERROR")
+        sys.exit(1)
+    """
 
     results_summary = {}
 
@@ -330,7 +433,8 @@ def main():
             num_workers=hdnnp_config.DATALOADER_NUM_WORKERS, 
             pin_memory=(DEVICE.type == 'cuda' and hdnnp_config.DATALOADER_PIN_MEMORY))
         train_metrics, train_plot_data = infer_and_evaluate_optimized(
-            model, train_loader_infer, sym_calc, DEVICE, g_min, g_max, "Train", use_force
+            model, train_loader_infer, sym_calc, DEVICE, sf_range_data, 
+            valid_indices_data, "Train", use_force
         )
         results_summary['Train'] = train_metrics
         
@@ -363,7 +467,8 @@ def main():
             num_workers=hdnnp_config.DATALOADER_NUM_WORKERS, 
             pin_memory=(DEVICE.type == 'cuda' and hdnnp_config.DATALOADER_PIN_MEMORY))
         test_metrics, test_plot_data = infer_and_evaluate_optimized(
-            model, test_loader, sym_calc, DEVICE, g_min, g_max, "Test", use_force
+            model, test_loader, sym_calc, DEVICE, sf_range_data, 
+            valid_indices_data, "Test", use_force
         )
         results_summary['Test'] = test_metrics
 

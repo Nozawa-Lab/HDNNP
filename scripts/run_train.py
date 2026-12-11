@@ -61,9 +61,10 @@ from hdnnp.train import train
 #from hdnnp.symmetry_calculator import SymmetryCalculator
 from hdnnp.symmetry_calculator_periodic import SymmetryCalculator
 from hdnnp.model import HDNNPModel
+from hdnnp.acsf_processing import normalize_acsf, filter_irrelevant_acsfs
 
 #PROCESSED_DIR = hdnnp_config.PROCESSED_DATA_DIR
-PROCESSED_DIR = Path("/home/takushima/HDNNP/data/processed_fp64_onlytetra")
+PROCESSED_DIR = Path("/home/takushima/HDNNP/data/processed_al_fe_pt_270_375")
 #TRAIN_VALID_DIR = PROCESSED_DIR / "train_valid"
 TRAIN_DIR = PROCESSED_DIR / "train"
 VALID_DIR = PROCESSED_DIR / "valid"
@@ -115,7 +116,9 @@ def calculate_and_save_sf_range(
     cell_batch = data_batch['cell'].to(device)
     N_atoms_batch = data_batch['N_atoms'].to(device).int()
     
-    all_g_vectors = []
+    # 各ACSF値を格納する辞書（ACSF index → 値のリスト）
+    acsf_values = {}
+    
     with torch.no_grad():
         for i in range(len(R_padded)):
             n_atoms = N_atoms_batch[i].item()
@@ -127,40 +130,93 @@ def calculate_and_save_sf_range(
             cell = cell_batch[i]
             
             # 対称性関数を計算
-            g_vectors = sym_calc.compute(R, Z, cell)
-            all_g_vectors.append(g_vectors)
+            g_vectors = sym_calc.compute(R, Z, cell)  # (n_atoms, 66)
+            
+            # 各原子について、その元素に対して有効なACSFのみを辞書に追加
+            for atom_idx in range(n_atoms):
+                z_val = int(Z[atom_idx].item())
+                species_symbols = sym_calc.z2element_map.get(z_val)
+                species_idx = sym_calc.species_map.get(species_symbols)
+                
+                if species_idx is None:
+                    continue
+                
+                # この元素種に対して有効なACSFのインデックス
+                valid_acsf_indices = sym_calc.valid_acsf_indices_per_species.get(species_idx, [])
+                
+                # 有効なACSFのみを辞書に追加
+                for acsf_idx in valid_acsf_indices:
+                    if acsf_idx not in acsf_values:
+                        acsf_values[acsf_idx] = []
+                    acsf_values[acsf_idx].append(g_vectors[atom_idx, acsf_idx].item())
 
-    if not all_g_vectors:
-        log("No valid structures found to calculate SF range.", level="WARN")
+    if not acsf_values:
+        log("No valid ACSF values found to calculate SF range.", level="WARN")
         return
 
-    full_g_tensor = torch.cat(all_g_vectors, dim=0)
+    # 最小値・最大値を計算
+    # 無関係なACSF（辞書に格納されていない）は g_min/g_max に 0 のまま
+    num_total_sf = sym_calc.g2_dim_total + sym_calc.num_species * sym_calc.g3_dim_total
+    g_min_full = torch.zeros(num_total_sf, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+    g_max_full = torch.zeros(num_total_sf, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
     
-    # 最小値と最大値を計算
-    g_min = torch.min(full_g_tensor, dim=0).values
-    g_max = torch.max(full_g_tensor, dim=0).values
+    for acsf_idx, values_list in acsf_values.items():
+        if len(values_list) > 0:
+            g_min_full[acsf_idx] = torch.tensor(min(values_list), dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+            g_max_full[acsf_idx] = torch.tensor(max(values_list), dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
 
     # 辞書にまとめて保存
-    sf_range_data = {'G_min': g_min.cpu(), 'G_max': g_max.cpu()}
+    sf_range_data = {'G_min': g_min_full.cpu(), 'G_max': g_max_full.cpu()}
     torch.save(sf_range_data, output_path)
     log(f"Symmetry function range (min/max) saved to: {output_path}")
-    log(f"  - Total atoms processed: {full_g_tensor.shape[0]}")
-    log(f"  - SF vector dimension: {full_g_tensor.shape[1]}")
+    log(f"  - Valid ACSF indices stored: {len(acsf_values)}")
+    log(f"  - SF vector dimension: {num_total_sf}")
+    
+    # valid_acsf_indices_per_species を別ファイルに保存
+    valid_indices_path = output_path.parent / "valid_acsf_indices.pt"
+    valid_indices_data = {
+        'valid_acsf_indices_per_species': sym_calc.valid_acsf_indices_per_species,
+        'num_valid_acsfs_per_element': len(list(
+            sym_calc.valid_acsf_indices_per_species.values()
+        )[0]) if sym_calc.valid_acsf_indices_per_species else 0,
+    }
+    torch.save(valid_indices_data, valid_indices_path)
+    log(f"Valid ACSF indices saved to: {valid_indices_path}")
 
 def evaluate(
     model_eval: HDNNPModel,
     dataloader_eval: torch.utils.data.DataLoader,
     sym_calc_eval: SymmetryCalculator,
     device_eval: torch.device,
-    force_training_enabled: bool
+    force_training_enabled: bool,
+    sf_range_data: dict = None,
+    valid_indices_data: dict = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     指定されたデータローダを使用してモデルを評価し、
     エネルギーと力のRMSE、および真値と予測値のペアを返します。
+    
+    Args:
+        model_eval: 評価対象のモデル
+        dataloader_eval: 評価データを提供するデータローダ
+        sym_calc_eval: 対称性関数計算機
+        device_eval: 計算に使用するデバイス
+        force_training_enabled: 力の計算を行うかどうか
+        sf_range_data: ACSF規格化用の最小値・最大値データ
+        valid_indices_data: 有効なACSFインデックス情報
     """
     log(f"Evaluating model on {dataloader_eval.dataset.split if hasattr(dataloader_eval.dataset, 'split') else 'provided'} data...")
     eval_start_time = time.time()
     model_eval.eval()
+
+    # ACSF規格化の準備
+    use_normalization = sf_range_data is not None and valid_indices_data is not None
+    if use_normalization:
+        g_min = sf_range_data['G_min'].to(device=device_eval, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        g_max = sf_range_data['G_max'].to(device=device_eval, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        valid_indices_per_species = valid_indices_data['valid_acsf_indices_per_species']
+        species_map = sym_calc_eval.species_map
+        z2element_map = sym_calc_eval.z2element_map
 
     try:
         data_batch = next(iter(dataloader_eval))
@@ -180,36 +236,44 @@ def evaluate(
 
     B, N_max, _ = R_batch.shape
 
-    E_pred_list = []
-    with torch.no_grad():
+    F_pred_batch = torch.full_like(F_true_batch, float('nan'))
+    
+    # エネルギーと力の予測を1つのループで実行
+    # （計算グラフを途切らせないため、always torch.enable_grad()）
+    with torch.enable_grad() if force_training_enabled else torch.no_grad():
+        # force計算が必要な場合はr_input_for_gradを作成、不要な場合はR_batchを使用
+        if force_training_enabled:
+            r_input_for_grad = R_batch.detach().clone().requires_grad_(True)
+        else:
+            r_input_for_grad = R_batch
+        
+        E_pred_list = []
         for i in range(B):
             n_atoms_i = N_atoms_batch[i].int().item()
             if n_atoms_i == 0:
-                E_pred_list.append(torch.tensor(0.0, device=device_eval, dtype=R_batch.dtype))
+                E_pred_list.append(torch.tensor(0.0, device=device_eval, dtype=r_input_for_grad.dtype))
                 continue
-            current_R_frame = R_batch[i, :n_atoms_i]
+            
+            current_R_frame = r_input_for_grad[i, :n_atoms_i]
             current_Z_frame = Z_batch[i, :n_atoms_i]
             current_cell = cell_batch[i]
             G_atoms_frame = sym_calc_eval.compute(current_R_frame, current_Z_frame, current_cell)
-            E_atoms_pred_frame = model_eval(G_atoms_frame, current_Z_frame)
-            E_pred_list.append(E_atoms_pred_frame.sum())
-    E_pred_batch = torch.stack(E_pred_list)
-
-    F_pred_batch = torch.full_like(F_true_batch, float('nan'))
-    if force_training_enabled:
-        with torch.enable_grad():
-            r_input_for_grad = R_batch.detach().clone().requires_grad_(True)
-            E_pred_samples_list = []
-            for i in range(B):
-                n_atoms_i = N_atoms_batch[i].int().item()
-                if n_atoms_i == 0:
-                    E_pred_samples_list.append(torch.tensor(0.0, device=device_eval, dtype=r_input_for_grad.dtype))
-                    continue
-                Gi = sym_calc_eval.compute(r_input_for_grad[i, :n_atoms_i], Z_batch[i, :n_atoms_i], cell_batch[i])
-                Ei_atoms = model_eval(Gi, Z_batch[i, :n_atoms_i])
-                E_pred_samples_list.append(Ei_atoms.sum())
             
-            E_total_for_grad = torch.stack(E_pred_samples_list).sum()
+            # Step 2-3: ACSF規格化とフィルタリング
+            if use_normalization:
+                G_norm = normalize_acsf(G_atoms_frame, g_min, g_max)
+                G_filtered = filter_irrelevant_acsfs(G_norm, current_Z_frame, valid_indices_per_species, species_map, z2element_map)
+                E_atoms_pred = model_eval(G_filtered, current_Z_frame)
+            else:
+                E_atoms_pred = model_eval(G_atoms_frame, current_Z_frame)
+            
+            E_pred_list.append(E_atoms_pred.sum())
+        
+        E_pred_batch = torch.stack(E_pred_list)
+        
+        # Force計算が必要な場合のみ勾配を計算
+        if force_training_enabled:
+            E_total_for_grad = E_pred_batch.sum()
             
             forces_grad_tuple = torch.autograd.grad(
                 outputs=E_total_for_grad, inputs=r_input_for_grad,
@@ -293,7 +357,7 @@ def main():
     parser.add_argument('--HIDDEN_LAYERS', type=int, nargs='+', help=f"Override HIDDEN_LAYERS (default: {hdnnp_config.HIDDEN_LAYERS})")
     parser.add_argument('--LOSS_ALPHA_E', type=float, help=f"Override LOSS_ALPHA_E (default: {hdnnp_config.LOSS_ALPHA_E})")
     parser.add_argument('--LOSS_BETA_F', type=float, help=f"Override LOSS_BETA_F (default: {hdnnp_config.LOSS_BETA_F})")
-    parser.add_argument('--CHECKPOINT_DIR', type=Path, help="Set a custom checkpoint directory for outputs")
+    parser.add_argument('-c', '--CHECKPOINT_DIR', type=Path, help="Set a custom checkpoint directory for outputs")
     
     args = parser.parse_args()
 
@@ -333,8 +397,15 @@ def main():
 
     log("Loading symmetry calculator...")
     sym_calc = SymmetryCalculator()
-    INPUT_DIM = sym_calc.total_sf_dim
-    log(f"Symmetry calculator loaded. Input dim: {INPUT_DIM}")
+    
+    # INPUT_DIM は各元素に対応する有効ACSF数（全元素で同じ）
+    if sym_calc.valid_acsf_indices_per_species:
+        INPUT_DIM = len(list(sym_calc.valid_acsf_indices_per_species.values())[0])
+        log(f"Symmetry calculator loaded. Input dim (filtered ACSF): {INPUT_DIM}")
+    else:
+        # fallback: 有効インデックスがない場合は従来の方式
+        INPUT_DIM = sym_calc.total_sf_dim
+        log(f"Symmetry calculator loaded. Input dim (unfiltered): {INPUT_DIM}")
     
     use_force = hdnnp_config.USE_FORCE_TRAINING
     log(f"Force training is {'ENABLED' if use_force else 'DISABLED'}.")
@@ -408,6 +479,25 @@ def main():
     log(f"Starting training using {hdnnp_config.OPTIMIZER_NAME} optimizer for max {hdnnp_config.TRAIN_MAX_ITERATIONS} iterations...")
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 
+    # SF range と valid indices を読み込む
+    sf_range_path = CHECKPOINT_DIR / "sf_range.pt"
+    valid_indices_path = CHECKPOINT_DIR / "valid_acsf_indices.pt"
+    sf_range_data = None
+    valid_indices_data = None
+    
+    if sf_range_path.exists() and valid_indices_path.exists():
+        try:
+            sf_range_data = torch.load(sf_range_path, weights_only=False)
+            valid_indices_data = torch.load(valid_indices_path, weights_only=False)
+            log(f"Loaded SF range from: {sf_range_path}")
+            log(f"Loaded valid ACSF indices from: {valid_indices_path}")
+        except Exception as e:
+            log(f"Error loading SF range or valid indices: {e}", level="WARN")
+            sf_range_data = None
+            valid_indices_data = None
+    else:
+        log("SF range or valid indices not found. Training without ACSF normalization/filtering.", level="WARN")
+
     training_start_time = time.time()
 
     if use_batch_training:
@@ -427,7 +517,9 @@ def main():
             model=model,
             sym_calc=sym_calc,
             device=DEVICE,
-            log_file_path=log_file_path
+            log_file_path=log_file_path,
+            sf_range_data=sf_range_data,
+            valid_indices_data=valid_indices_data
         )
     training_duration = time.time() - training_start_time
     log(f"Training completed in {training_duration:.2f} seconds. Ran for {len(loss_hist)} iterations.")
@@ -445,7 +537,8 @@ def main():
     if model_trained is not None:
         log("Evaluating final trained model on training data...")
         rmse_E_final, rmse_F_final, E_true_pa_plot, E_pred_pa_plot = evaluate(
-            model_trained, train_loader_full_no_shuffle, sym_calc, DEVICE, use_force
+            model_trained, train_loader_full_no_shuffle, sym_calc, DEVICE, use_force,
+            sf_range_data=sf_range_data, valid_indices_data=valid_indices_data
         )
         log(f"Final per-atom Energy RMSE (on training data): {rmse_E_final.item() if not torch.isnan(rmse_E_final) else 'N/A':.6f}")
         if use_force:

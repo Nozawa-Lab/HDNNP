@@ -100,6 +100,10 @@ class SymmetryCalculator:
             self.species_pair_lookup_matrix[first, second] = channel
             self.species_pair_lookup_matrix[second, first] = channel
 
+        # 有効なACSFインデックスを構築
+        from .acsf_processing import build_valid_acsf_indices
+        self.valid_acsf_indices_per_species = build_valid_acsf_indices(self)
+
         # 既存の推論・外挿診断コードと同じマッピングを公開する。
         self.sf_index_map: List[str] = [] # 対称関数インデックスのマッピング(例: "G2(H-O): eta=0.10, rs=0.50")
         for first, second in self.species_pair_indices_list:
@@ -327,7 +331,7 @@ class SymmetryCalculator:
             )
 
         G3 = torch.zeros(
-            (num_atoms, self.g3_dim_total), device=device, dtype=dtype
+            (num_atoms, self.num_species * self.g3_dim_total), device=device, dtype=dtype
         )
         if num_pairs >= 2:
             pair1_indices, pair2_indices = self._build_triplet_pair_indices(idx_i)
@@ -402,11 +406,13 @@ class SymmetryCalculator:
                     ).reshape(valid.numel(), -1)
 
                     central_indices = idx_i[pair1]
+                    central_element_species = species_indices[central_indices]
                     neighbor1_species = species_indices[idx_j[pair1]]
                     neighbor2_species = species_indices[idx_j[pair2]]
                     channels = lookup[neighbor1_species, neighbor2_species]
                     target_columns = (
-                        channels.unsqueeze(1) * self.num_g3_base_params
+                        central_element_species.unsqueeze(1) * self.g3_dim_total
+                        + channels.unsqueeze(1) * self.num_g3_base_params
                         + base_indices
                     )
                     G3.index_put_(

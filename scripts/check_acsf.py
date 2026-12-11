@@ -155,7 +155,7 @@ def calculate_and_save_sf_range(
         log("No valid structures found to calculate SF range.", level="WARN")
         return
     
-# 最小値・最大値を計算
+    # 最小値・最大値を計算
     # 無関係なACSF（辞書に格納されていない）は g_min/g_max に 0 のまま
     num_total_sf = sym_calc.g2_dim_total + sym_calc.num_species * sym_calc.g3_dim_total
     g_min_full = torch.zeros(num_total_sf, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
@@ -193,6 +193,62 @@ def calculate_and_save_sf_range(
         all_g_vectors_filtered.append(G_filtered)
 
     return all_g_vectors_filtered, g_min_full, g_max_full
+
+def load_sf_range_and_calculate(
+    dataloader: torch.utils.data.DataLoader, 
+    sym_calc: SymmetryCalculator, 
+    device: torch.device,
+    sf_range_data: dict = None,
+):
+    try:
+        data_batch = next(iter(dataloader))
+    except StopIteration:
+        log("Dataloader is empty. Cannot calculate SF range.", level="WARN")
+        return    
+
+    R_padded = data_batch['R'].to(device)
+    Z_padded = data_batch['Z'].to(device)
+    cell_batch = data_batch['cell'].to(device)
+    N_atoms_batch = data_batch['N_atoms'].to(device).int()
+
+    all_g_vectors = []
+    with torch.no_grad():
+        for i in range(len(R_padded)):
+            n_atoms = N_atoms_batch[i].item()
+            if n_atoms == 0:
+                continue
+            
+            R = R_padded[i, :n_atoms]
+            Z = Z_padded[i, :n_atoms]
+            cell = cell_batch[i]
+            
+            # 対称性関数を計算
+            g_vectors = sym_calc.compute(R, Z, cell)
+            all_g_vectors.append(g_vectors)
+    
+    if not all_g_vectors:
+        log("No valid structures found to calculate SF range.", level="WARN")
+        return
+
+    use_normalization = sf_range_data is not None
+    if use_normalization:
+        g_min = sf_range_data['G_min'].to(device=device, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        g_max = sf_range_data['G_max'].to(device=device, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        valid_indices_per_species = sym_calc.valid_acsf_indices_per_species
+        species_map = sym_calc.species_map
+        z2element_map = sym_calc.z2element_map
+
+    all_g_vectors_filtered = []
+    for i in range(len(all_g_vectors)):
+        G = all_g_vectors[i]
+        n_atoms = G.shape[0]
+        Z = Z_padded[i, :n_atoms]
+        G_norm = normalize_acsf(G, g_min, g_max)
+        
+        G_filtered = filter_irrelevant_acsfs(G_norm, Z, valid_indices_per_species, species_map, z2element_map)
+        all_g_vectors_filtered.append(G_filtered)
+
+    return all_g_vectors_filtered
 
 def save_acsf_to_csv(sym_calc, all_g_vectors_dict, g_min, g_max, output_path: Path):
     """
@@ -245,7 +301,7 @@ def main():
     
     args = parser.parse_args()
 
-    PROCESSED_DIR = Path("/home/takushima/HDNNP/check_chkpt/processed/")
+    PROCESSED_DIR = Path("/home/takushima/HDNNP/data/Al13Fe4_111_test/fe5processed")
     CHECK_DIR = PROCESSED_DIR / args.DATASET
     SPLITS_JSON = PROCESSED_DIR / hdnnp_config.SPLITS_FILENAME
 
@@ -301,7 +357,7 @@ def main():
 
     log("Loading training data...")
 
-    train_loader_full_no_shuffle = get_dataloader(
+    data_loader_full_no_shuffle = get_dataloader(
         splits_json=SPLITS_JSON,
         processed_dir=CHECK_DIR,
         split=args.DATASET,
@@ -314,8 +370,13 @@ def main():
 
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
     sf_range_path = CHECKPOINT_DIR / hdnnp_config.SF_RANGE_FILENAME
-    all_g_vectors_list, g_min, g_max = calculate_and_save_sf_range(train_loader_full_no_shuffle, sym_calc, DEVICE)
-
+    if not sf_range_path.exists():
+        all_g_vectors_list, g_min, g_max = calculate_and_save_sf_range(data_loader_full_no_shuffle, sym_calc, DEVICE)
+    else:
+        sf_range_data = torch.load(sf_range_path, weights_only=False)
+        all_g_vectors_list = load_sf_range_and_calculate(data_loader_full_no_shuffle, sym_calc, DEVICE, sf_range_data)
+        g_min = sf_range_data['G_min'].to(device=DEVICE, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
+        g_max = sf_range_data['G_max'].to(device=DEVICE, dtype=hdnnp_config.DEFAULT_TORCH_DTYPE)
     all_g_vectors_dict = {}
     for i in range(n_data):
         system_name = splits[args.DATASET][i]
