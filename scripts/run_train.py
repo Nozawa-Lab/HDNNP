@@ -393,7 +393,7 @@ def main():
     if hdnnp_config.EXTRAPOLATION_CHECK_ENABLED:
         CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
         sf_range_path = CHECKPOINT_DIR / hdnnp_config.SF_RANGE_FILENAME
-        calculate_and_save_sf_range(train_loader_full_no_shuffle, sym_calc, DEVICE, sf_range_path)
+        calculate_and_save_sf_range(train_loader_full_no_shuffle, sym_calc, DEVICE, sf_range_path) 
 
     log("Initializing model...")
     model = HDNNPModel(INPUT_DIM).to(DEVICE)
